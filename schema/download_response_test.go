@@ -17,7 +17,7 @@ func (f responseTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 func TestFetchIntrospectionValidatesBeforeReturning(t *testing.T) {
-	const valid = `{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"Query"}]}}}`
+	const valid = `{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"kind":"OBJECT","name":"Query","fields":[{"name":"viewer"}]}]}}}`
 	for _, encoded := range []bool{false, true} {
 		for _, compressed := range []bool{false, true} {
 			for _, tc := range []struct {
@@ -27,6 +27,10 @@ func TestFetchIntrospectionValidatesBeforeReturning(t *testing.T) {
 				{"valid", valid, true},
 				{"GraphQL error with partial data", `{"data":{"__schema":null},"errors":[{"message":"failed"}]}`, false},
 				{"missing schema", `{"data":{}}`, false},
+				{"mis-cased envelope", `{"Data":{"__SCHEMA":{"queryType":{"name":"Query"},"types":[{"kind":"OBJECT","name":"Query","fields":[{"name":"viewer"}]}]}}}`, false},
+				{"null type", `{"data":{"__schema":{"queryType":{"name":"Query"},"types":[null]}}}`, false},
+				{"missing query root", `{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"kind":"SCALAR","name":"String"}]}}}`, false},
+				{"empty query root", `{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"kind":"OBJECT","name":"Query","fields":[]}]}}}`, false},
 				{"invalid JSON", "not JSON", false},
 			} {
 				data := []byte(tc.body)
@@ -83,11 +87,31 @@ func TestReplaceSchemaFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceSchemaFile(path, []byte("new")); err != nil {
+	if err := replaceSchemaFile(path, []byte("new"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	got, err := os.ReadFile(path)
 	if err != nil || string(got) != "new" {
 		t.Fatalf("published file = %q, %v", got, err)
+	}
+}
+
+func TestReplaceSchemaFilePreservesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "link.json")
+	target := filepath.Join(dir, "target.json")
+	if err := os.Symlink("target.json", link); err != nil {
+		t.Skipf("cannot create fixture symlink: %v", err)
+	}
+	for _, want := range []string{"initial", "updated"} {
+		if err := replaceSchemaFile(link, []byte(want), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if destination, err := os.Readlink(link); err != nil || destination != "target.json" {
+			t.Fatalf("link destination = %q, %v", destination, err)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != want {
+			t.Fatalf("target = %q, %v, want %q", data, err, want)
+		}
 	}
 }

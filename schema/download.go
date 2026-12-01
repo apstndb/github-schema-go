@@ -160,7 +160,11 @@ func downloadToFile(outputPath string, compress bool) error {
 	if err != nil {
 		return err
 	}
-	if err := replaceSchemaFile(outputPath, data); err != nil {
+	mode := os.FileMode(0644)
+	if compress {
+		mode = 0666 // Match os.Create for new compressed output.
+	}
+	if err := replaceSchemaFile(outputPath, data, mode); err != nil {
 		return fmt.Errorf("failed to publish schema: %w", err)
 	}
 	return nil
@@ -247,58 +251,122 @@ func fetchIntrospection(client *http.Client, token string, compress bool) ([]byt
 }
 
 func validateIntrospection(body []byte) error {
-	var response struct {
-		Errors json.RawMessage
-		Data   struct {
-			Schema *struct {
-				QueryType struct{ Name string }
-				Types     []json.RawMessage
-			} `json:"__schema"`
-		}
-	}
+	var response, data, schema, queryType map[string]json.RawMessage
 	if err := json.Unmarshal(body, &response); err != nil {
 		return fmt.Errorf("failed to parse response as JSON: %w", err)
 	}
-	if len(response.Errors) != 0 {
-		return fmt.Errorf("GraphQL errors: %s", response.Errors)
+	if errors, present := response["errors"]; present {
+		return fmt.Errorf("GraphQL errors: %s", errors)
 	}
-	if s := response.Data.Schema; s == nil || s.QueryType.Name == "" || len(s.Types) == 0 {
+	var types []map[string]json.RawMessage
+	if json.Unmarshal(response["data"], &data) != nil ||
+		json.Unmarshal(data["__schema"], &schema) != nil ||
+		json.Unmarshal(schema["queryType"], &queryType) != nil ||
+		json.Unmarshal(schema["types"], &types) != nil {
 		return fmt.Errorf("missing GraphQL introspection schema")
+	}
+	queryName := introspectionString(queryType["name"])
+	if queryName == "" || len(types) == 0 {
+		return fmt.Errorf("missing GraphQL introspection query type or type definitions")
+	}
+	queryFound := false
+	for _, entry := range types {
+		name, kind := introspectionString(entry["name"]), introspectionString(entry["kind"])
+		if name == "" || kind == "" {
+			return fmt.Errorf("invalid GraphQL introspection type definition")
+		}
+		if name == queryName {
+			var fields []map[string]json.RawMessage
+			if kind != "OBJECT" || json.Unmarshal(entry["fields"], &fields) != nil || len(fields) == 0 {
+				return fmt.Errorf("invalid GraphQL introspection query root %q", name)
+			}
+			for _, field := range fields {
+				if introspectionString(field["name"]) == "" {
+					return fmt.Errorf("invalid field of GraphQL introspection query root %q", name)
+				}
+			}
+			queryFound = true
+		}
+	}
+	if !queryFound {
+		return fmt.Errorf("GraphQL introspection query root %q is absent from types", queryName)
 	}
 	return nil
 }
 
-func replaceSchemaFile(path string, data []byte) error {
-	mode := os.FileMode(0600)
-	info, err := os.Stat(path)
-	if err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("output path is not a regular file: %s", path)
-		}
-		mode = info.Mode().Perm()
-		// Publish to the target of an existing symlink, as ordinary file writes do.
-		path, err = filepath.EvalSymlinks(path)
-		if err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
+func introspectionString(raw json.RawMessage) string {
+	var value string
+	_ = json.Unmarshal(raw, &value)
+	return value
+}
 
-	f, err := os.CreateTemp(filepath.Dir(path), ".schema-*")
+// Resolve the final component separately so a dangling output symlink
+// creates its target rather than being replaced by the published file.
+func resolveSchemaPath(path string) (string, os.FileInfo, error) {
+	for range 40 {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			dir, name := filepath.Split(path)
+			if dir == "" {
+				dir = "."
+			}
+			parent, err := filepath.EvalSymlinks(dir)
+			if err != nil {
+				return "", nil, err
+			}
+			return filepath.Join(parent, name), nil, nil
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			resolved, err := filepath.EvalSymlinks(path)
+			return resolved, info, err
+		}
+		target, err := os.Readlink(path)
+		if err != nil {
+			return "", nil, err
+		}
+		if filepath.IsAbs(target) {
+			path = target
+		} else {
+			dir, _ := filepath.Split(path)
+			path = dir + target
+		}
+	}
+	return "", nil, fmt.Errorf("too many symlinks in schema output path")
+}
+
+func replaceSchemaFile(path string, data []byte, mode os.FileMode) error {
+	path, info, err := resolveSchemaPath(path)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	if info != nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("output path is not a regular file: %s", path)
+	}
+	privateDir, err := os.MkdirTemp(filepath.Dir(path), ".schema-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(privateDir)
+	tempPath := filepath.Join(privateDir, "output")
+	f, err := os.OpenFile(tempPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tempPath)
 	defer f.Close()
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
-	if err := f.Chmod(mode); err != nil {
-		return err
+	if info != nil {
+		if err := f.Chmod(info.Mode().Perm()); err != nil {
+			return err
+		}
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return os.Rename(tempPath, path)
 }
