@@ -115,3 +115,21 @@ func TestReplaceSchemaFilePreservesSymlink(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceSchemaFilePreservesReadOnlyOutput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "schema.json")
+	if err := os.WriteFile(path, []byte("old"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		f.Close()
+		t.Skip("process can write read-only files")
+	}
+	if err := replaceSchemaFile(path, []byte("new"), 0644); err == nil {
+		t.Fatal("replaced a file that cannot be opened for writing")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "old" {
+		t.Fatalf("output file = %q, %v", got, err)
+	}
+}

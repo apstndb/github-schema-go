@@ -342,8 +342,19 @@ func replaceSchemaFile(path string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if info != nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("output path is not a regular file: %s", path)
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("output path is not a regular file: %s", path)
+		}
+		// Rename needs permission on the directory alone. Check the file's
+		// write permissions as well, matching the previous in-place write.
+		existing, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := existing.Close(); err != nil {
+			return err
+		}
 	}
 	privateDir, err := os.MkdirTemp(filepath.Dir(path), ".schema-*")
 	if err != nil {
