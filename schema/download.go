@@ -3,19 +3,19 @@ package schema
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
-
-	"github.com/apstndb/go-yamlformat"
+	"path/filepath"
 )
 
 const (
 	// GitHubAPIURL is the GitHub GraphQL API endpoint
 	GitHubAPIURL = "https://api.github.com/graphql"
-	
+
 	// IntrospectionQuery is the GraphQL introspection query
 	IntrospectionQuery = `
 	{
@@ -117,288 +117,188 @@ func DownloadSchema(outputPath string) error {
 	return DownloadIntrospectionSchema(outputPath)
 }
 
-// DownloadAndCompressSchema downloads the schema with gzip compression.
-// When possible, it uses GitHub API's native gzip compression to reduce bandwidth usage.
-// The compressed data is saved directly without re-compression.
+// DownloadAndCompressSchema validates and atomically publishes a gzip schema file.
+// A valid gzip response from GitHub is stored without recompressing it.
 func DownloadAndCompressSchema(outputPath string) error {
-	// Get GitHub token from gh auth
-	cmd := exec.Command("gh", "auth", "token")
-	tokenBytes, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("failed to get GitHub token (run 'gh auth login'): %w", err)
-	}
-	token := string(bytes.TrimSpace(tokenBytes))
-	
-	// Prepare GraphQL request
-	requestBody := map[string]string{
-		"query": IntrospectionQuery,
-	}
-	
-	jsonBody, err := yamlformat.MarshalJSON(requestBody)
-	if err != nil {
-		return fmt.Errorf("failed to marshal request: %w", err)
-	}
-	
-	// Create HTTP request
-	req, err := http.NewRequest("POST", GitHubAPIURL, bytes.NewReader(jsonBody))
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-	
-	req.Header.Set("Authorization", "bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept-Encoding", "gzip")
-	
-	// Use custom transport to prevent automatic decompression
-	client := &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
-		},
-	}
-	
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to execute request: %w", err)
-	}
-	defer resp.Body.Close()
-	
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
-	}
-	
-	// Check if response is compressed
-	if resp.Header.Get("Content-Encoding") != "gzip" {
-		// Fallback: read uncompressed and compress it
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			return fmt.Errorf("failed to read response: %w", err)
-		}
-		
-		// Validate it's valid JSON
-		var result map[string]interface{}
-		if err := yamlformat.Unmarshal(body, &result); err != nil {
-			return fmt.Errorf("failed to parse response as JSON: %w", err)
-		}
-		
-		// Check for errors in response
-		if errors, ok := result["errors"]; ok {
-			return fmt.Errorf("GraphQL errors: %v", errors)
-		}
-		
-		// Create output file and compress
-		out, err := os.Create(outputPath)
-		if err != nil {
-			return fmt.Errorf("failed to create output file: %w", err)
-		}
-		defer out.Close()
-		
-		gz := gzip.NewWriter(out)
-		defer gz.Close()
-		
-		if _, err := gz.Write(body); err != nil {
-			return fmt.Errorf("failed to write compressed data: %w", err)
-		}
-	} else {
-		// Response is already compressed, save directly
-		out, err := os.Create(outputPath)
-		if err != nil {
-			return fmt.Errorf("failed to create output file: %w", err)
-		}
-		defer out.Close()
-		
-		if _, err := io.Copy(out, resp.Body); err != nil {
-			return fmt.Errorf("failed to write compressed data: %w", err)
-		}
-	}
-	
-	return nil
+	return downloadToFile(outputPath, true)
 }
 
-// DownloadToWriter downloads introspection schema and writes to writer
+// DownloadToWriter downloads an uncompressed introspection schema.
 func DownloadToWriter(w io.Writer) error {
 	return DownloadIntrospectionToWriter(w)
 }
 
-// DownloadAndCompressToWriter downloads introspection schema with native compression and writes to writer
+// DownloadAndCompressToWriter validates and writes a gzip introspection schema.
 func DownloadAndCompressToWriter(w io.Writer) error {
-	// Get GitHub token from gh auth
-	cmd := exec.Command("gh", "auth", "token")
-	tokenBytes, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("failed to get GitHub token (run 'gh auth login'): %w", err)
-	}
-	token := string(bytes.TrimSpace(tokenBytes))
-	
-	// Prepare GraphQL request
-	requestBody := map[string]string{
-		"query": IntrospectionQuery,
-	}
-	
-	jsonBody, err := yamlformat.MarshalJSON(requestBody)
-	if err != nil {
-		return fmt.Errorf("failed to marshal request: %w", err)
-	}
-	
-	// Create HTTP request
-	req, err := http.NewRequest("POST", GitHubAPIURL, bytes.NewReader(jsonBody))
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-	
-	req.Header.Set("Authorization", "bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept-Encoding", "gzip")
-	
-	// Use custom transport to prevent automatic decompression
-	client := &http.Client{
-		Transport: &http.Transport{
-			DisableCompression: true,
-		},
-	}
-	
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to execute request: %w", err)
-	}
-	defer resp.Body.Close()
-	
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
-	}
-	
-	// Check if response is compressed
-	if resp.Header.Get("Content-Encoding") != "gzip" {
-		// Fallback: compress on the fly
-		gz := gzip.NewWriter(w)
-		defer gz.Close()
-		
-		if _, err := io.Copy(gz, resp.Body); err != nil {
-			return fmt.Errorf("failed to write compressed response: %w", err)
-		}
-	} else {
-		// Response is already compressed, copy directly
-		if _, err := io.Copy(w, resp.Body); err != nil {
-			return fmt.Errorf("failed to write compressed response: %w", err)
-		}
-	}
-	
-	return nil
+	return downloadToWriter(w, true)
 }
 
-// DownloadIntrospectionSchema downloads the GitHub GraphQL schema using the standard
-// introspection query. The schema is saved in the GraphQL introspection format,
-// which includes the data wrapper: {"data": {"__schema": {...}}}.
+// DownloadIntrospectionSchema validates and atomically publishes an introspection schema.
 // Requires GitHub authentication via 'gh auth login'.
 func DownloadIntrospectionSchema(outputPath string) error {
-	// Get GitHub token from gh auth
-	cmd := exec.Command("gh", "auth", "token")
-	tokenBytes, err := cmd.Output()
+	return downloadToFile(outputPath, false)
+}
+
+// DownloadIntrospectionToWriter validates and writes an introspection schema.
+func DownloadIntrospectionToWriter(w io.Writer) error {
+	return downloadToWriter(w, false)
+}
+
+func downloadToWriter(w io.Writer, compress bool) error {
+	data, err := downloadIntrospection(compress)
 	if err != nil {
-		return fmt.Errorf("failed to get GitHub token (run 'gh auth login'): %w", err)
+		return err
 	}
-	token := string(bytes.TrimSpace(tokenBytes))
-	
-	// Prepare GraphQL request
-	requestBody := map[string]string{
-		"query": IntrospectionQuery,
+	if _, err := io.Copy(w, bytes.NewReader(data)); err != nil {
+		return fmt.Errorf("failed to write schema: %w", err)
 	}
-	
-	jsonBody, err := yamlformat.MarshalJSON(requestBody)
-	if err != nil {
-		return fmt.Errorf("failed to marshal request: %w", err)
-	}
-	
-	// Create HTTP request
-	req, err := http.NewRequest("POST", GitHubAPIURL, bytes.NewReader(jsonBody))
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-	
-	req.Header.Set("Authorization", "bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	
-	// Execute request
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to execute request: %w", err)
-	}
-	defer resp.Body.Close()
-	
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
-	}
-	
-	// Read response
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("failed to read response: %w", err)
-	}
-	
-	// Validate it's valid JSON
-	var result map[string]interface{}
-	if err := yamlformat.Unmarshal(body, &result); err != nil {
-		return fmt.Errorf("failed to parse response as JSON: %w", err)
-	}
-	
-	// Check for errors in response
-	if errors, ok := result["errors"]; ok {
-		return fmt.Errorf("GraphQL errors: %v", errors)
-	}
-	
-	// Write to file
-	if err := os.WriteFile(outputPath, body, 0644); err != nil {
-		return fmt.Errorf("failed to write file: %w", err)
-	}
-	
 	return nil
 }
 
-// DownloadIntrospectionToWriter downloads introspection schema and writes to writer
-func DownloadIntrospectionToWriter(w io.Writer) error {
-	// Get GitHub token from gh auth
-	cmd := exec.Command("gh", "auth", "token")
-	tokenBytes, err := cmd.Output()
+func downloadToFile(outputPath string, compress bool) error {
+	data, err := downloadIntrospection(compress)
 	if err != nil {
-		return fmt.Errorf("failed to get GitHub token (run 'gh auth login'): %w", err)
+		return err
 	}
-	token := string(bytes.TrimSpace(tokenBytes))
-	
-	// Prepare GraphQL request
-	requestBody := map[string]string{
-		"query": IntrospectionQuery,
+	if err := replaceSchemaFile(outputPath, data); err != nil {
+		return fmt.Errorf("failed to publish schema: %w", err)
 	}
-	
-	jsonBody, err := yamlformat.MarshalJSON(requestBody)
+	return nil
+}
+
+func downloadIntrospection(compress bool) ([]byte, error) {
+	token, err := exec.Command("gh", "auth", "token").Output()
 	if err != nil {
-		return fmt.Errorf("failed to marshal request: %w", err)
+		return nil, fmt.Errorf("failed to get GitHub token (run 'gh auth login'): %w", err)
 	}
-	
-	// Create HTTP request
-	req, err := http.NewRequest("POST", GitHubAPIURL, bytes.NewReader(jsonBody))
+	client := &http.Client{}
+	if compress {
+		client.Transport = &http.Transport{DisableCompression: true}
+		defer client.CloseIdleConnections()
+	}
+	return fetchIntrospection(client, string(bytes.TrimSpace(token)), compress)
+}
+
+func fetchIntrospection(client *http.Client, token string, compress bool) ([]byte, error) {
+	body, err := json.Marshal(map[string]string{"query": IntrospectionQuery})
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
-	
+	req, err := http.NewRequest(http.MethodPost, GitHubAPIURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
 	req.Header.Set("Authorization", "bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
-	
-	// Execute request
-	client := &http.Client{}
+	if compress {
+		// Explicit negotiation keeps net/http from decoding the gzip body.
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
+
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to execute request: %w", err)
+		return nil, fmt.Errorf("failed to execute request: %w", err)
 	}
 	defer resp.Body.Close()
-	
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("GitHub API returned HTTP %d", resp.StatusCode)
 	}
-	
-	// Copy response to writer
-	if _, err := io.Copy(w, resp.Body); err != nil {
-		return fmt.Errorf("failed to write response: %w", err)
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
-	
+	data := raw
+	encoding := resp.Header.Get("Content-Encoding")
+	switch encoding {
+	case "gzip":
+		z, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("failed to open gzip response: %w", err)
+		}
+		defer z.Close()
+		data, err = io.ReadAll(z)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decompress response: %w", err)
+		}
+	case "", "identity":
+	default:
+		return nil, fmt.Errorf("unsupported content encoding %q", encoding)
+	}
+	if err := validateIntrospection(data); err != nil {
+		return nil, err
+	}
+	if !compress {
+		return data, nil
+	}
+	if encoding == "gzip" {
+		return raw, nil
+	}
+
+	var buf bytes.Buffer
+	z := gzip.NewWriter(&buf)
+	if _, err := z.Write(data); err != nil {
+		return nil, fmt.Errorf("failed to compress response: %w", err)
+	}
+	if err := z.Close(); err != nil {
+		return nil, fmt.Errorf("failed to finish compressed response: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func validateIntrospection(body []byte) error {
+	var response struct {
+		Errors json.RawMessage
+		Data   struct {
+			Schema *struct {
+				QueryType struct{ Name string }
+				Types     []json.RawMessage
+			} `json:"__schema"`
+		}
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return fmt.Errorf("failed to parse response as JSON: %w", err)
+	}
+	if len(response.Errors) != 0 {
+		return fmt.Errorf("GraphQL errors: %s", response.Errors)
+	}
+	if s := response.Data.Schema; s == nil || s.QueryType.Name == "" || len(s.Types) == 0 {
+		return fmt.Errorf("missing GraphQL introspection schema")
+	}
 	return nil
+}
+
+func replaceSchemaFile(path string, data []byte) error {
+	mode := os.FileMode(0600)
+	info, err := os.Stat(path)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("output path is not a regular file: %s", path)
+		}
+		mode = info.Mode().Perm()
+		// Publish to the target of an existing symlink, as ordinary file writes do.
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	f, err := os.CreateTemp(filepath.Dir(path), ".schema-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
